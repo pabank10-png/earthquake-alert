@@ -2,7 +2,9 @@ import os
 import json
 import requests
 import smtplib
-import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from html import escape
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from math import radians, cos, sin, asin, sqrt
@@ -74,11 +76,11 @@ def load_history():
     try:
         with open(SENT_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
         return []
 
     if not isinstance(data, list):
-        return []
+        raise ValueError("Invalid alert history")
 
     history = []
     for item in data:
@@ -93,7 +95,7 @@ def save_history(history):
     """Save recent event fingerprints and source IDs."""
     unique = {}
     for item in history:
-        key = item.get("fingerprint") or f"{item.get('source', '')}:{item.get('source_id', '')}"
+        key = item.get("legacy_id") or (item.get("source"), item.get("source_id") or item.get("fingerprint"))
         if key:
             unique[key] = item
 
@@ -120,28 +122,23 @@ def fetch_earthquakes():
     
     print(f"⚪ [EMSC] ดึงข้อมูลอัปเดตหลัง: {updated_after.astimezone(ICT).strftime('%H:%M:%S')} ICT")
     
-    resp = requests.get(url, params=params, timeout=30)
+    resp = requests.get(url, params=params, timeout=(5, 12))
     
-    # แก้ไขปัญหา JSON เปล่าที่ทำให้ Error
-    if resp.status_code == 204 or not resp.text.strip():
+    resp.raise_for_status()
+    if resp.status_code == 204:
         return []
-    
     try:
-        # EMSC จะส่งมาเป็นรายบรรทัด (NDJSON) หรือ JSON ก้อนเดียว
-        # เราต้องตรวจสอบว่ามีคำว่า "features" ไหม (ถ้าใช้ format: json แบบ GeoJSON)
         data = resp.json()
-        if isinstance(data, dict) and "features" in data:
-            return data["features"]
-        elif isinstance(data, list):
-            return data
-        return []
-    except:
-        # ถ้าพยายามแกะ JSON แล้วพัง ให้ลองกวาดเป็นบรรทัด (กันเหนียว)
-        events = []
-        for line in resp.text.strip().split('\n'):
-            try: events.append(json.loads(line))
-            except: continue
-        return events
+    except ValueError:
+        data = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        if not data:
+            raise ValueError("Empty EMSC response")
+    if isinstance(data, dict):
+        data = data.get("features", [data] if "properties" in data or "time" in data else None)
+    if not isinstance(data, list):
+        raise ValueError("Unexpected EMSC response")
+    return data
+
 
 def parse_source_time(value):
     if not value:
@@ -158,7 +155,7 @@ def parse_source_time(value):
 def is_recent_tmd_publication(event, now_utc):
     """Accept TMD entries published from now back through the last 15 minutes."""
     published_at = event.get("available_at")
-    if published_at is None:
+    if published_at is None or published_at.tzinfo is None:
         return False
 
     publication_age = now_utc - published_at
@@ -167,37 +164,52 @@ def is_recent_tmd_publication(event, now_utc):
 
 def fetch_tmd_earthquakes():
     """Fetch TMD's official RSS feed."""
-    resp = requests.get(TMD_RSS_URL, timeout=30)
+    resp = requests.get(TMD_RSS_URL, timeout=(5, 12))
     resp.raise_for_status()
     root = ET.fromstring(resp.content)
+    if root.find("channel") is None:
+        raise ValueError("Unexpected TMD RSS")
     ns = {"geo": "http://www.w3.org/2003/01/geo/", "tmd": "http://www.earthquake.tmd.go.th"}
     events = []
 
     for item in root.findall("./channel/item"):
-        link = item.findtext("link", "")
-        event_time = parse_source_time(item.findtext("tmd:time", "", ns).replace(" UTC", "+00:00"))
-        available_at = parse_source_time(item.findtext("pubDate", ""))
-        if not event_time:
-            continue
-
-        event_id = link.split("earthquake=")[-1] if "earthquake=" in link else ""
-        events.append({
-            "id": event_id or f"TMD-{event_time.isoformat()}",
-            "source": "TMD",
-            "source_id": event_id,
-            "available_at": available_at,
-            "event_dt_utc": event_time,
-            "mag": float(item.findtext("tmd:magnitude", "0", ns)),
-            "place": item.findtext("title", "Unknown Region").strip(),
-            "time": event_time.astimezone(ICT).strftime("%d %b %Y %H:%M ICT"),
-            "depth": float(item.findtext("tmd:depth", "0", ns)),
-            "lat": float(item.findtext("geo:lat", "0", ns)),
-            "lon": float(item.findtext("geo:long", "0", ns)),
-            "source_url": link,
-            "usgs_url": link,
-            "map_url": f"https://www.google.com/maps?q={item.findtext('geo:lat', '0', ns)},{item.findtext('geo:long', '0', ns)}",
-        })
+        try:
+            event = parse_tmd_item(item, ns)
+        except (ValueError, TypeError, OverflowError):
+            event = None
+        if event:
+            events.append(event)
+        else:
+            print("::warning::Skipped invalid TMD event")
+    if not events:
+        raise ValueError("Empty or invalid TMD feed")
     return events
+
+
+def parse_tmd_item(item, ns):
+    link = item.findtext("link", "")
+    event_time = parse_source_time(item.findtext("tmd:time", "", ns).replace(" UTC", "+00:00"))
+    available_at = parse_source_time(item.findtext("pubDate", ""))
+    if not event_time or not event_time.tzinfo:
+        return None
+
+    event_id = link.split("earthquake=")[-1] if "earthquake=" in link else ""
+    return {
+        "id": event_id or f"TMD-{event_time.isoformat()}",
+        "source": "TMD",
+        "source_id": event_id,
+        "available_at": available_at,
+        "event_dt_utc": event_time,
+        "mag": float(item.findtext("tmd:magnitude", "0", ns)),
+        "place": item.findtext("title", "Unknown Region").strip(),
+        "time": event_time.astimezone(ICT).strftime("%d %b %Y %H:%M ICT"),
+        "depth": float(item.findtext("tmd:depth", "0", ns)),
+        "lat": float(item.findtext("geo:lat", "0", ns)),
+        "lon": float(item.findtext("geo:long", "0", ns)),
+        "source_url": link,
+        "usgs_url": link,
+        "map_url": f"https://www.google.com/maps?q={item.findtext('geo:lat', '0', ns)},{item.findtext('geo:long', '0', ns)}",
+    }
 
 
 def build_event_id(eq):
@@ -218,10 +230,9 @@ def parse_event(eq):
     coords = geom.get("coordinates", [props.get("lon"), props.get("lat"), props.get("depth")])
 
     time_val = props.get("time", "")
-    try:
-        ev_dt = datetime.fromisoformat(time_val.replace("Z", "+00:00"))
-    except:
-        ev_dt = datetime.now(timezone.utc)
+    ev_dt = parse_source_time(time_val)
+    if not ev_dt or not ev_dt.tzinfo:
+        raise ValueError("Invalid EMSC event time")
 
     # EMSC ใช้ flynn_region สำหรับชื่อสถานที่
     place = props.get("flynn_region") or props.get("place") or "Unknown Region"
@@ -229,13 +240,13 @@ def parse_event(eq):
     
     return {
         "id": build_event_id(eq),
-        "mag": props.get("mag", 0),
+        "mag": float(props["mag"]),
         "place": place,
         "time": ev_dt.astimezone(ICT).strftime("%d %b %Y %H:%M ICT"),
         "event_dt_utc": ev_dt,
-        "depth": coords[2] if len(coords) > 2 else 0,
-        "lat": coords[1],
-        "lon": coords[0],
+        "depth": abs(float(coords[2] or 0)) if len(coords) > 2 else 0,
+        "lat": float(coords[1]),
+        "lon": float(coords[0]),
         "usgs_url": f"https://www.seismicportal.eu/eventdetails.html?unid={unid}" if unid else "",
         "map_url": f"https://www.google.com/maps?q={coords[1]},{coords[0]}"
     }
@@ -246,7 +257,7 @@ def magnitude_emoji(mag):
     if mag >= 6: return "🟠"
     return "🟡"
 
-def send_line(events):
+def send_line(events, group_id):
     lines = [f"🌍 แจ้งเตือนแผ่นดินไหว (≥ {MIN_MAGNITUDE})\n"]
     for i, e in enumerate(events[:10], 1):
         source = e.get("source", "ข้อมูลต้นทาง")
@@ -261,31 +272,32 @@ def send_line(events):
         )
     headers = {"Authorization": f"Bearer {LINE_CHANNEL_ACCESS_TOKEN}", "Content-Type": "application/json"}
     message_text = "\n".join(lines)
-    all_ok = True
-    for group_id in LINE_GROUP_IDS:
-        resp = requests.post(
-            "https://api.line.me/v2/bot/message/push",
-            headers=headers,
-            json={"to": group_id, "messages": [{"type": "text", "text": message_text}]},
-            timeout=15
-        )
-        if resp.status_code != 200:
-            print(f"⚠️ ส่ง LINE ไปยัง {group_id} ไม่สำเร็จ: {resp.text}")
-            all_ok = False
-    return all_ok
+    resp = requests.post(
+        "https://api.line.me/v2/bot/message/push",
+        headers=headers,
+        json={"to": group_id, "messages": [{"type": "text", "text": message_text}]},
+        timeout=15,
+    )
+    return resp.status_code == 200
+
+
 def send_email(events):
     now_str = datetime.now(ICT).strftime("%d %b %Y %H:%M ICT")
-    rows = "".join([f"<tr><td style='text-align:center'>{i+1}</td><td style='text-align:center;font-weight:bold'>M{e['mag']}</td><td>{e['place']}</td><td style='text-align:center'>{e['time']}</td><td style='text-align:center'>{e['depth']:.1f} กม.</td><td style='text-align:center'><a href='{e['map_url']}'>📍 Map</a></td><td style='text-align:center'><a href='{e['usgs_url']}'>🔗 {e.get('source', 'EMSC')}</a></td></tr>" for i, e in enumerate(events)])
-    body = f"<html><body><h2>🌍 รายงานแผ่นดินไหว ≥ {MIN_MAGNITUDE} (EMSC)</h2><table border='1' cellpadding='8' cellspacing='0' style='border-collapse:collapse;width:100%'><thead><tr style='background:#2c3e50;color:white'><th>#</th><th>ขนาด</th><th>สถานที่</th><th>เวลา (ICT)</th><th>ความลึก</th><th>แผนที่</th><th>ข้อมูล</th></tr></thead><tbody>{rows}</tbody></table></body></html>"
+    sources = " + ".join(sorted({e["source"] for e in events}))
+    rows = "".join([f"<tr><td style='text-align:center'>{i+1}</td><td style='text-align:center;font-weight:bold'>M{e['mag']}</td><td>{escape(e['place'])}</td><td style='text-align:center'>{e['time']}</td><td style='text-align:center'>{e['depth']:.1f} กม.</td><td style='text-align:center'><a href='{e['map_url']}'>📍 Map</a></td><td style='text-align:center'><a href='{e['usgs_url']}'>🔗 {e.get('source', 'EMSC')}</a></td></tr>" for i, e in enumerate(events)])
+    body = f"<html><body><h2>🌍 รายงานแผ่นดินไหว ≥ {MIN_MAGNITUDE} ({sources})</h2><table border='1' cellpadding='8' cellspacing='0' style='border-collapse:collapse;width:100%'><thead><tr style='background:#2c3e50;color:white'><th>#</th><th>ขนาด</th><th>สถานที่</th><th>เวลา (ICT)</th><th>ความลึก</th><th>แผนที่</th><th>ข้อมูล</th></tr></thead><tbody>{rows}</tbody></table></body></html>"
     msg = MIMEMultipart("alternative"); msg["Subject"] = f"🌍 แจ้งเตือนแผ่นดินไหว | {now_str}"; msg["From"] = EMAIL_SENDER; msg["To"] = ", ".join(EMAIL_RECEIVERS); msg.attach(MIMEText(body, "html", "utf-8"))
     try:
-        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
-            server.starttls(); server.login(EMAIL_SENDER, EMAIL_PASSWORD); server.sendmail(EMAIL_SENDER, EMAIL_RECEIVERS, msg.as_string())
-        return True
-    except: return False
+        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=20) as server:
+            server.starttls(); server.login(EMAIL_SENDER, EMAIL_PASSWORD); refused = server.sendmail(EMAIL_SENDER, EMAIL_RECEIVERS, msg.as_string())
+        return not refused
+    except (OSError, smtplib.SMTPException):
+        return False
 
 def same_event(a, b):
     """Match the same physical event across TMD and EMSC catalogs."""
+    if a.get("source") == b.get("source") and a.get("source_id") and b.get("source_id"):
+        return a["source_id"] == b["source_id"]
     time_diff = abs((a["event_dt_utc"] - b["event_dt_utc"]).total_seconds()) / 60
     distance = haversine(a["lat"], a["lon"], b["lat"], b["lon"])
     magnitude_diff = abs(float(a["mag"]) - float(b["mag"]))
@@ -296,18 +308,18 @@ def same_event(a, b):
     )
 
 
-def history_contains(event, history):
+def find_record(event, history):
     for item in history:
-        if event["source_id"] and event["source_id"] == item.get("source_id"):
-            return True
+        if event["source"] == item.get("source") and event["source_id"] and event["source_id"] == item.get("source_id"):
+            return item
         if item.get("event_time"):
             stored = dict(item)
             stored["event_dt_utc"] = parse_source_time(item["event_time"])
             if stored["event_dt_utc"] and same_event(event, stored):
-                return True
+                return item
         if event["id"] == item.get("legacy_id"):
-            return True
-    return False
+            return item
+    return None
 
 
 def history_record(event):
@@ -336,23 +348,84 @@ def choose_first_source(events):
     return chosen
 
 
+def read_source(name, fetch):
+    for attempt in range(3):
+        try:
+            return fetch()
+        except (requests.RequestException, ET.ParseError, ValueError) as exc:
+            print(f"{name} attempt {attempt + 1}: {type(exc).__name__}")
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+    print(f"::warning::{name} unavailable after 3 attempts")
+    return None
+
+
+def collect():
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(read_source, "EMSC", fetch_earthquakes)
+        second = pool.submit(read_source, "TMD", fetch_tmd_earthquakes)
+        raw, tmd = first.result(), second.result()
+    if raw is None and tmd is None:
+        raise RuntimeError("Both earthquake sources unavailable")
+    emsc = []
+    for item in raw or []:
+        try:
+            event = parse_event(item)
+            updated = parse_source_time(item.get("properties", item).get("lastupdate"))
+            event.update(source="EMSC", source_id=event["id"], source_url=event["usgs_url"],
+                         available_at=updated if updated and updated.tzinfo else event["event_dt_utc"])
+            emsc.append(event)
+        except (ValueError, TypeError, AttributeError, IndexError, KeyError):
+            print("::warning::Skipped invalid EMSC event")
+    if raw and not emsc and tmd is None:
+        raise RuntimeError("No usable earthquake source")
+    return emsc, tmd or []
+
+
+def deliver(events, history):
+    # Store only channel slots in the public history, never group IDs or emails.
+    if events and (not LINE_GROUP_IDS or not EMAIL_RECEIVERS):
+        raise RuntimeError("Missing notification destinations")
+    targets = {f"line-{i}": group for i, group in enumerate(dict.fromkeys(LINE_GROUP_IDS))}
+    targets["email"] = None
+    pending = []
+    for event in events:
+        record = find_record(event, history)
+        if record is None:
+            record = history_record(event)
+            record["pending"] = list(targets)
+            history.append(record)
+        if record.get("pending") and not any(r is record for _, r in pending):
+            pending.append((event, record))
+
+    print(f"Events needing delivery: {len(pending)}")
+    for key, group in targets.items():
+        queue = [(e, r) for e, r in pending if key in r.get("pending", [])]
+        for start in range(0, len(queue), 10):
+            batch = queue[start:start + 10]
+            payload = [e for e, _ in batch]
+            try:
+                ok = send_line(payload, group) if group else send_email(payload)
+            except requests.RequestException:
+                ok = False
+            if not ok:
+                print(f"::error::Delivery failed for {key}")
+                continue
+            for _, record in batch:
+                record["pending"].remove(key)
+                if not record["pending"]:
+                    del record["pending"]
+    return not any(r.get("pending") for _, r in pending)
+
+
 if __name__ == "__main__":
     print("🔍 [TMD + EMSC] เริ่มการตรวจสอบแผ่นดินไหว...")
     try:
         history = load_history()
         print(f"📚 โหลด history มาแล้ว {len(history)} รายการ")
 
-        emsc_raw = fetch_earthquakes()
-        emsc_events = [parse_event(item) for item in emsc_raw if item]
-        for raw, event in zip(emsc_raw, emsc_events):
-            props = raw.get("properties", raw)
-            event["source"] = "EMSC"
-            event["source_id"] = event["id"]
-            event["available_at"] = parse_source_time(props.get("lastupdate")) or event["event_dt_utc"]
-            event["source_url"] = event.get("usgs_url", "")
-
+        emsc_events, tmd_events = collect()
         now_utc = datetime.now(timezone.utc)
-        tmd_events = fetch_tmd_earthquakes()
         recent_tmd_events = [
             event for event in tmd_events
             if is_recent_tmd_publication(event, now_utc)
@@ -376,20 +449,11 @@ if __name__ == "__main__":
         )]
         in_area = [e for e in recent if is_target_location(e)]
         selected = choose_first_source(in_area)
-        new_events = [e for e in selected if not history_contains(e, history)]
-
-        print(f"📊 เหลือ event ล่าสุดในพื้นที่ {len(selected)} รายการ")
-        if new_events:
-            print(f"🆕 พบ event ใหม่ {len(new_events)} รายการ")
-            for event in new_events:
-                print(f"   - [{event['source']}] {event['source_id']} | M{event['mag']} | {event['place']}")
-            if send_line(new_events) and send_email(new_events):
-                history.extend(history_record(event) for event in new_events)
-                save_history(history)
-        else:
-            print("✅ ไม่มีแผ่นดินไหวใหม่ในพื้นที่เฝ้าระวัง")
-            save_history(history)
-        print("\n✅ สำเร็จทั้งหมด!")
+        print(f"เหตุที่ผ่านเกณฑ์ {len(selected)} รายการ")
+        delivered = deliver(selected, history)
+        save_history(history)
+        if not delivered:
+            raise RuntimeError("Notification delivery incomplete")
     except Exception as e:
         print(f"\n❌ เกิดข้อผิดพลาด: {e}")
         raise

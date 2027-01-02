@@ -16,17 +16,16 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Ensure history file exists
-        run: |
-          if [ ! -f sent_earthquakes.json ]; then
-            printf '[]\n' > sent_earthquakes.json
-          fi
+      - name: Validate history
+        run: test -s sent_earthquakes.json
 
       - name: Install dependencies
         run: pip install -r requirements.txt
@@ -35,6 +34,7 @@ jobs:
         run: python -m unittest -v test_earthquake_alert.py
 
       - name: Run earthquake alert
+        id: alert
         env:
           LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
           LINE_GROUP_IDS: ${{ secrets.LINE_GROUP_IDS }}
@@ -44,7 +44,7 @@ jobs:
         run: python earthquake_alert.py
 
       - name: Commit earthquake history
-        if: ${{ success() && hashFiles('sent_earthquakes.json') != '' }}
+        if: ${{ !cancelled() && steps.alert.outcome != 'skipped' && hashFiles('sent_earthquakes.json') != '' }}
         run: |
           if git diff --quiet -- sent_earthquakes.json; then
             echo "No history changes to commit"
